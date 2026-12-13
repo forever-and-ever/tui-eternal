@@ -4,7 +4,7 @@
 use std::io::{self, ErrorKind, Stdout, Write};
 use std::panic;
 use std::sync::Once;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
@@ -19,9 +19,27 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Size;
 use ratatui::{Frame, Terminal};
 
-/// Whether a [`Screen`] holds the terminal: one terminal serves the process, and the panic hook
-/// must know whether to restore it.
-static ENGAGED: AtomicBool = AtomicBool::new(false);
+// A caught panic can leave the screen alive. Neither that screen nor a
+// concurrent restore may outlive the reservation and touch the next screen.
+static CLAIMS: AtomicU8 = AtomicU8::new(0);
+const SCREEN: u8 = 1;
+const RAW: u8 = 2;
+const RESTORING: u8 = 4;
+
+fn active() -> bool {
+    CLAIMS.load(SeqCst) == SCREEN | RAW
+}
+
+fn require_active() -> io::Result<()> {
+    if active() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            ErrorKind::NotConnected,
+            "screen was restored",
+        ))
+    }
+}
 
 /// Installs the panic hook once per process.
 static HOOK: Once = Once::new();
@@ -52,19 +70,15 @@ impl Screen {
     /// # Errors
     ///
     /// The terminal's refusal of raw mode or of a setup write, and [`ErrorKind::ResourceBusy`]
-    /// while another screen holds the terminal.
+    /// while another screen holds the terminal. A panic during setup can interrupt it
+    /// with [`ErrorKind::NotConnected`].
     pub fn open(reports: Reports) -> io::Result<Self> {
-        if ENGAGED.swap(true, Ordering::SeqCst) {
+        if CLAIMS.compare_exchange(0, SCREEN, SeqCst, SeqCst).is_err() {
             return Err(io::Error::new(
                 ErrorKind::ResourceBusy,
                 "another screen holds the terminal",
             ));
         }
-        if let Err(error) = enable_raw_mode() {
-            ENGAGED.store(false, Ordering::SeqCst);
-            return Err(error);
-        }
-        // Own the restore before any further fallible setup.
         let engaged = Engaged;
         HOOK.call_once(|| {
             let previous = panic::take_hook();
@@ -73,6 +87,8 @@ impl Screen {
                 previous(info);
             }));
         });
+        enable_raw_mode()?;
+        CLAIMS.store(SCREEN | RAW, SeqCst);
         let mut output = Output(io::stdout());
         execute!(output, EnterAlternateScreen, Hide)?;
         if reports.mouse {
@@ -84,20 +100,24 @@ impl Screen {
         if reports.paste {
             execute!(output, EnableBracketedPaste)?;
         }
-        Ok(Self {
+        let screen = Self {
             terminal: Terminal::new(CrosstermBackend::new(output))?,
             _engaged: engaged,
-        })
+        };
+        require_active()?;
+        Ok(screen)
     }
 
     /// Draws one frame.
     ///
     /// # Errors
     ///
-    /// The terminal's refusal of the frame's writes.
+    /// The terminal's refusal of the frame's writes, or [`ErrorKind::NotConnected`] if a
+    /// panic restored the terminal. Drop this screen before opening another.
     pub fn draw(&mut self, render: impl FnOnce(&mut Frame<'_>)) -> io::Result<()> {
+        require_active()?;
         self.terminal.draw(render)?;
-        Ok(())
+        require_active()
     }
 
     /// The terminal's size, in cells.
@@ -112,7 +132,7 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        // Release before the terminal field drops, so that its own cursor write is forgiven.
+        // Silence ratatui's final cursor write before the terminal field drops.
         release();
     }
 }
@@ -124,13 +144,17 @@ struct Engaged;
 impl Drop for Engaged {
     fn drop(&mut self) {
         release();
+        CLAIMS.fetch_and(!SCREEN, SeqCst);
     }
 }
 
 /// Restores the terminal, once per engagement: a panic restores it before its report prints, and
 /// the unwinding screen must not restore it again, which would move the cursor over the report.
 fn release() {
-    if ENGAGED.swap(false, Ordering::SeqCst) {
+    if CLAIMS
+        .compare_exchange(SCREEN | RAW, SCREEN | RESTORING, SeqCst, SeqCst)
+        .is_ok()
+    {
         let _ = execute!(
             io::stdout(),
             DisableBracketedPaste,
@@ -140,27 +164,27 @@ fn release() {
             LeaveAlternateScreen
         );
         let _ = disable_raw_mode();
+        CLAIMS.fetch_and(!RESTORING, SeqCst);
     }
 }
 
-/// Standard output, whose refusals are forgiven once the terminal is released. A hung-up terminal
-/// refuses every write, and ratatui's own `Drop` reports a refused cursor write with `eprintln!`,
-/// which panics once standard error is gone too.
+/// Ratatui writes on drop even after panic restoration. That write must
+/// neither disturb the panic report nor trigger a second panic on hangup.
 #[derive(Debug)]
 struct Output(Stdout);
 
 impl Write for Output {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        match self.0.write(bytes) {
-            Err(_) if !ENGAGED.load(Ordering::SeqCst) => Ok(bytes.len()),
-            written => written,
+        let mut output = self.0.lock();
+        if active() {
+            output.write(bytes)
+        } else {
+            Ok(bytes.len())
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match self.0.flush() {
-            Err(_) if !ENGAGED.load(Ordering::SeqCst) => Ok(()),
-            flushed => flushed,
-        }
+        let mut output = self.0.lock();
+        if active() { output.flush() } else { Ok(()) }
     }
 }
